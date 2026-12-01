@@ -6,19 +6,34 @@ Namespace `ApiMedia\Documentation`. PHP 8.3+ и intl.
 ## Установка
 
 ```bash
-composer require apimediaru/filament-documentation:^0.1
+composer require apimediaru/filament-documentation:^0.2
 ```
 
 Добавьте plugin в выбранную панель.
 
 ```php
+use ApiMedia\Documentation\DocumentationNode;
 use ApiMedia\Documentation\DocumentationPlugin;
+use Illuminate\Support\Facades\Gate;
 
-return $panel->plugin(DocumentationPlugin::make());
+return $panel->plugin(
+    DocumentationPlugin::make()
+        ->navigationGroup('Управление')
+        ->authorize(
+            fn (DocumentationNode $node): bool =>
+                Gate::allows('documentation.view', $node),
+        ),
+);
 ```
 
 Раздел доступен пользователям, допущенным в эту панель. Пакет использует
-её auth middleware и остаётся независимым от ролей приложения.
+её auth middleware и остаётся независимым от ролей приложения. Оба метода
+необязательны: без `navigationGroup()` страница остаётся вне группы, без
+`authorize()` все читатели панели видят всю документацию.
+
+Authorization callback получает неизменяемый узел с `type`, `source` и `path`.
+Запрет руководства или раздела наследуется всеми потомками. Если пользователю
+недоступен ни один узел, пункт меню скрывается, а прямой вход возвращает 403.
 
 ## Объявление руководства
 
@@ -52,30 +67,62 @@ return $panel->plugin(DocumentationPlugin::make());
 ```text
 docs/
 ├── ru/
-│   ├── 01-create-page.md
-│   └── 02-publish-news.md
+│   ├── 01-content/
+│   │   ├── _index.md
+│   │   ├── 01-create-page.md
+│   │   └── 02-publish-news.md
+│   └── 02-roles.md
 └── en/
-    ├── 01-create-page.md
-    └── 02-publish-news.md
+    ├── 01-content/
+    │   ├── _index.md
+    │   ├── 01-create-page.md
+    │   └── 02-publish-news.md
+    └── 02-roles.md
 ```
 
-Название главы берётся из первого заголовка `#`. Имя после числового префикса
-задаёт адрес главы. Переименование `01-create-page.md` в `03-create-page.md`
-сохраняет адрес `create-page`. Имена переводов, включая порядок, должны совпадать.
+Подпапки образуют вложенное оглавление любой глубины. Каждый раздел содержит
+`_index.md`, первый заголовок которого задаёт название и обзор раздела. Корневой
+`_index.md` необязателен и служит обзором всего руководства. Плоские главы
+продолжают поддерживаться.
+
+Название главы берётся из первого заголовка `#`. Имена каталогов и файлов после
+числовых префиксов задают адрес. Переименование `01-create-page.md` в
+`03-create-page.md` сохраняет адрес `content/create-page`. Имена переводов,
+включая порядок, должны совпадать.
 Для адреса имя нормализуется через Laravel `Str::slug`, как в исходном просмотрщике.
 Например, `03-Работа_с_блоками.md` получает адрес `rabota-s-blokami`.
 
 Язык выбирается по активной локали приложения. Для en без английской главы
 показывается ru с пометкой. Для прочих локалей используется русский текст.
 Пакет следует механизму смены локали панели. При смене языка сохраняйте
-параметры source/chapter в адресе страницы. Livewire сохраняет локаль
-компонента в последующих запросах, поэтому смена языка панели должна
-открыть страницу заново в новой локали.
+сегментный адрес выбранной главы. Livewire сохраняет локаль компонента
+в последующих запросах, поэтому смена языка панели должна открывать страницу
+заново в новой локали.
+
+Русское дерево является основным. Английский перевод может пропустить главу или
+раздел и получить русский fallback. Английский узел без русского оригинала,
+отличающийся путь перевода и раздел без русского `_index.md` считаются ошибкой.
+
+## Ссылки между главами
+
+Используйте обычные относительные ссылки на реальные Markdown-файлы.
+
+```markdown
+[Публикация новости](../02-news/01-publish.md)
+[Настройки](../02-news/01-publish.md#settings)
+
+## Настройки {#settings}
+```
+
+Просмотрщик преобразует такую ссылку в URL текущей Filament-панели и выполняет
+переход без полной перезагрузки. Anchor задаётся явно через `{#anchor}` и должен
+совпадать в переводах. Ссылки работают внутри одного руководства.
 
 ## Ссылки и отключение
 
 ```php
 $url = DocumentationPlugin::url('site', 'create-page');
+$nestedUrl = DocumentationPlugin::url('site', 'content/create-page');
 $otherPanelUrl = DocumentationPlugin::url('site', 'create-page', panelId: 'admin');
 ```
 
@@ -92,6 +139,7 @@ return $panel->plugin(
 После отключения руководство исчезает из меню и resolver возвращает null.
 Старая ссылка на удалённую или отключённую главу показывает «Глава не найдена».
 При входе без параметров открывается первая доступная глава.
+Старые адреса с `?source=...&chapter=...` перенаправляются на сегментный URL.
 
 ## Поставка
 
@@ -111,7 +159,13 @@ composer install
 composer test
 composer analyse
 composer lint
+php artisan documentation:check
 ```
+
+`documentation:check` проверяет вложенную структуру, переводы, `_index.md`,
+дублирующиеся пути, относительные ссылки и anchors. При ошибке команда возвращает
+ненулевой код. В production просмотрщик записывает подробность структурной ошибки
+в лог и показывает пользователю безопасное сообщение.
 
 При работе через Docker стартера доступны Makefile-цели documentation-test,
 documentation-analyse и documentation-lint.

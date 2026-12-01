@@ -89,6 +89,124 @@ class CatalogTest extends TestCase
     }
 
     #[Test]
+    public function reads_nested_sections_and_rewrites_markdown_links(): void
+    {
+        mkdir($this->root.'/docs/ru/01-content', 0777, true);
+        file_put_contents($this->root.'/docs/ru/01-content/_index.md', '# Контент');
+        file_put_contents($this->root.'/docs/ru/01-content/01-page.md', "# Страница\n\n## Настройки {#settings}");
+        file_put_contents($this->root.'/docs/ru/01-intro.md', "# Введение\n\n[Настройки](01-content/01-page.md#settings)");
+
+        $source = $this->catalog()->sources('ru')['site'];
+        $this->assertSame(['content', 'content/page', 'intro'], array_keys($source->chapters));
+        $html = $source->chapters['intro']->html(static fn (string $path): string => '/admin/documentation/site/'.$path);
+        $this->assertStringContainsString('href="/admin/documentation/site/content/page#settings"', $html);
+        $this->assertStringContainsString('class="documentation-internal-link"', $html);
+        $this->assertStringContainsString('id="settings"', $source->chapters['content/page']->html());
+    }
+
+    #[Test]
+    public function only_commonmark_links_are_validated_and_rewritten(): void
+    {
+        file_put_contents($this->root.'/docs/ru/01-intro.md', <<<'MD'
+            # Intro
+
+            ```markdown
+            [missing](missing-fenced.md) [example](02-page.md)
+            ```
+
+            `[missing](missing-inline.md) [example](02-page.md)`
+
+            \[missing](missing-escaped.md) \[example](02-page.md)
+
+            ![Example [missing](missing-alt.md)](example.png)
+
+            [Page](02-page.md)
+            MD);
+        file_put_contents($this->root.'/docs/ru/02-page.md', '# Page');
+
+        $chapter = $this->catalog()->chapter('site', 'intro', 'ru');
+        $html = $chapter->html(static fn (string $path): string => '/panel/'.$path);
+
+        $this->assertSame(3, substr_count($html, '[example](02-page.md)'));
+        $this->assertSame(1, substr_count($html, 'href="/panel/page"'));
+    }
+
+    #[Test]
+    public function resolves_reference_and_inline_destinations_with_spaces_and_parentheses(): void
+    {
+        file_put_contents($this->root.'/docs/ru/01-intro.md', <<<'MD'
+            # Intro
+
+            [*inline*](02-a(b)%20c.md#part "Title") and [reference][chapter].
+
+            [chapter]: <02-a(b) c.md#part>
+            MD);
+        file_put_contents($this->root.'/docs/ru/02-a(b) c.md', "# Chapter\n\n## Part {#part}");
+
+        $chapter = $this->catalog()->chapter('site', 'intro', 'ru');
+        $html = $chapter->html(static fn (string $path): string => '/panel/'.$path);
+
+        $this->assertSame(2, substr_count($html, 'href="/panel/ab-c#part"'));
+        $this->assertStringContainsString('title="Title"', $html);
+        $denied = $chapter->html(static fn (): ?string => null);
+        $this->assertStringNotContainsString('href=', $denied);
+        $this->assertStringContainsString('<em>inline</em> and reference.', $denied);
+    }
+
+    #[Test]
+    public function builds_navigation_for_sections_at_any_depth_and_a_guide_overview(): void
+    {
+        file_put_contents($this->root.'/docs/ru/_index.md', '# Обзор сайта');
+        mkdir($this->root.'/docs/ru/01-content/01-pages', 0777, true);
+        file_put_contents($this->root.'/docs/ru/01-content/_index.md', '# Контент');
+        file_put_contents($this->root.'/docs/ru/01-content/01-pages/_index.md', '# Страницы');
+        file_put_contents($this->root.'/docs/ru/01-content/01-pages/01-create.md', '# Создание страницы');
+
+        $source = $this->catalog()->sources('ru')['site'];
+
+        $this->assertSame(['', 'content', 'content/pages', 'content/pages/create'], array_keys($source->chapters));
+        $this->assertSame('Обзор сайта', $source->firstChapter()->title);
+        $this->assertSame($source->firstChapter(), $source->navigation[0]->chapter);
+        $content = $source->navigation[1];
+        $this->assertSame('Контент', $content->chapter->title);
+        $pages = $content->children[0];
+        $this->assertSame('Страницы', $pages->chapter->title);
+        $create = $pages->children[0];
+        $this->assertSame('Создание страницы', $create->chapter->title);
+        $this->assertSame([], $create->children);
+    }
+
+    #[Test]
+    public function english_section_can_use_russian_index_fallback(): void
+    {
+        mkdir($this->root.'/docs/ru/01-content', 0777, true);
+        mkdir($this->root.'/docs/en/01-content', 0777, true);
+        file_put_contents($this->root.'/docs/ru/01-content/_index.md', '# Контент');
+        file_put_contents($this->root.'/docs/ru/01-content/01-page.md', '# Страница');
+        file_put_contents($this->root.'/docs/en/01-content/01-page.md', '# Page');
+
+        $source = $this->catalog()->sources('en')['site'];
+
+        $this->assertTrue($source->chapters['content']->fallback);
+        $this->assertSame('Контент', $source->chapters['content']->title);
+        $this->assertFalse($source->chapters['content/page']->fallback);
+        $this->assertSame('Page', $source->chapters['content/page']->title);
+    }
+
+    #[Test]
+    public function changing_a_section_order_prefix_preserves_nested_paths(): void
+    {
+        mkdir($this->root.'/docs/ru/01-content', 0777, true);
+        file_put_contents($this->root.'/docs/ru/01-content/_index.md', '# Контент');
+        file_put_contents($this->root.'/docs/ru/01-content/01-page.md', '# Страница');
+        $this->assertNotNull($this->catalog()->chapter('site', 'content/page', 'ru'));
+
+        rename($this->root.'/docs/ru/01-content', $this->root.'/docs/ru/09-content');
+
+        $this->assertNotNull($this->catalog()->chapter('site', 'content/page', 'ru'));
+    }
+
+    #[Test]
     public function rejects_chapter_symlinks_outside_the_guide(): void
     {
         file_put_contents($this->root.'/secret.md', '# Secret');

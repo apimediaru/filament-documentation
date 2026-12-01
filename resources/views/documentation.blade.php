@@ -6,8 +6,16 @@
 
         .documentation-nav > .fi-section + .fi-section { margin-top: 1rem; }
         .documentation-nav ul { list-style: none; margin: 0; padding: 0; }
+        .documentation-nav-item { display: flex; align-items: center; gap: .125rem; }
+        .documentation-nav-item button {
+            flex: 0 0 auto; padding: .25rem; border-radius: .375rem;
+            color: var(--gray-500);
+        }
+        .documentation-nav-item button:hover { background: rgba(127, 127, 127, .12); }
+        .documentation-nav-chevron { width: .875rem; height: .875rem; transition: transform .15s ease; }
+        .documentation-nav-chevron-open { transform: rotate(90deg); }
         .documentation-nav a {
-            display: block; width: 100%; text-align: start;
+            display: block; flex: 1 1 auto; min-width: 0; text-align: start;
             padding: .375rem .5rem; border-radius: .5rem;
             font-size: .875rem; line-height: 1.35;
             background: none; border: 0; cursor: pointer; text-decoration: none;
@@ -53,27 +61,34 @@
             @foreach ($sources as $guide)
                 <x-filament::section :heading="$guide->title" compact>
                     <ul>
-                        @foreach ($guide->chapters as $entry)
-                            <li>
-                                <a href="{{ static::getUrl(['source' => $guide->id, 'chapter' => $entry->slug]) }}"
-                                   @if ($source === $guide->id && $chapter === $entry->slug) aria-current="page" @endif>
-                                    {{ $entry->title }}
-                                </a>
-                            </li>
-                        @endforeach
+                        @include('documentation::navigation-items', [
+                            'items' => $guide->navigation,
+                            'guide' => $guide,
+                            'currentChapter' => $source === $guide->id ? ($chapter ?? '') : null,
+                            'depth' => 0,
+                        ])
                     </ul>
                 </x-filament::section>
             @endforeach
         </nav>
         <x-filament::section>
-            @if ($current === null)
+            @if ($catalogError)
+                <p role="alert">{{ __('documentation::documentation.unavailable') }}</p>
+            @elseif ($current === null)
                 <p>{{ __($source !== null || $chapter !== null ? 'documentation::documentation.missing' : 'documentation::documentation.empty') }}</p>
             @else
                 @if ($current->fallback)
                     <p role="status">{{ __('documentation::documentation.fallback') }}</p>
                 @endif
                 <div class="documentation" lang="{{ $current->fallback ? 'ru' : app()->getLocale() }}"
-                    x-data x-init="$el.querySelectorAll('table').forEach(table => {
+                    x-data
+                    x-on:click="
+                        const link = $event.target.closest('a.documentation-internal-link');
+                        if (! link || $event.button !== 0 || $event.metaKey || $event.ctrlKey || $event.shiftKey || $event.altKey) return;
+                        $event.preventDefault();
+                        Livewire.navigate(link.href);
+                    "
+                    x-init="$el.querySelectorAll('table').forEach(table => {
                         const wrap = document.createElement('div');
                         wrap.className = 'documentation-table-scroll';
                         table.replaceWith(wrap);

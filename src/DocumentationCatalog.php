@@ -6,6 +6,8 @@ use Collator;
 use Composer\InstalledVersions;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
+use RecursiveDirectoryIterator;
+use RecursiveIteratorIterator;
 
 final class DocumentationCatalog
 {
@@ -77,7 +79,14 @@ final class DocumentationCatalog
 
     public function chapter(string $source, string $chapter, string $locale, array $excluded = []): ?DocumentationChapter
     {
-        return $this->sources($locale, $excluded)[$source]->chapters[$chapter] ?? null;
+        $sources = $this->sources($locale, $excluded);
+
+        return isset($sources[$source]) ? $sources[$source]->chapter($chapter) : null;
+    }
+
+    public function validate(): void
+    {
+        $this->sources('ru');
     }
 
     /** @return array<string, string> */
@@ -97,47 +106,250 @@ final class DocumentationCatalog
     /** @return array<string, DocumentationChapter> */
     private function chapters(string $directory, string $locale): array
     {
-        $translations = [];
-        foreach (['ru', 'en'] as $language) {
-            foreach (glob($directory.'/'.$language.'/*.md') ?: [] as $path) {
-                $resolved = realpath($path);
-                if ($resolved === false || ! str_starts_with($resolved, $directory.DIRECTORY_SEPARATOR)) {
-                    throw new InvalidArgumentException("Documentation file escapes its source: {$path}");
-                }
-                $filename = basename($path, '.md');
-                $ordered = preg_match('/^(\d+)[-_](.+)$/D', $filename, $matches);
-                $slug = Str::slug($ordered ? $matches[2] : $filename);
-                if ($slug === '') {
-                    throw new InvalidArgumentException("Invalid documentation filename: {$path}");
-                }
-                if (isset($translations[$slug][$language])) {
-                    throw new InvalidArgumentException("Duplicate documentation chapter: {$path}");
-                }
-                if (! preg_match('/^#[ \t]+(.+)$/m', file_get_contents($resolved), $heading) || trim($heading[1]) === '') {
-                    throw new InvalidArgumentException("Missing chapter heading: {$path}");
-                }
-                $translations[$slug][$language] = [
-                    'path' => $resolved, 'filename' => $filename,
-                    'title' => trim($heading[1]), 'order' => $ordered ? (int) $matches[1] : 0,
-                ];
+        $russian = $this->languageFiles($directory, 'ru', true);
+        $english = $this->languageFiles($directory, 'en', false);
+
+        foreach ($english as $path => $translation) {
+            $original = $russian[$path] ?? null;
+            if ($original === null) {
+                throw new InvalidArgumentException("English documentation has no Russian original: {$translation['relative']}");
+            }
+            if ($original['relative'] !== $translation['relative']) {
+                throw new InvalidArgumentException("Mismatched documentation translations: {$translation['relative']}");
+            }
+            $originalAnchors = $original['anchors'];
+            $translationAnchors = $translation['anchors'];
+            sort($originalAnchors);
+            sort($translationAnchors);
+            if ($originalAnchors !== $translationAnchors) {
+                throw new InvalidArgumentException("Mismatched documentation anchors: {$translation['relative']}");
             }
         }
+
         $chapters = [];
-        foreach ($translations as $slug => $languages) {
-            if (isset($languages['ru'], $languages['en']) && $languages['ru']['filename'] !== $languages['en']['filename']) {
-                throw new InvalidArgumentException("Mismatched documentation translations: {$directory}/{$slug}");
-            }
-            $language = $locale === 'en' && isset($languages['en']) ? 'en' : 'ru';
-            $file = $languages[$language] ?? null;
-            if ($file === null) {
-                continue;
-            }
-            $chapters[$slug] = new DocumentationChapter(
-                $slug, $file['title'], $file['path'], $file['order'], $locale === 'en' && $language === 'ru',
+        foreach ($russian as $path => $original) {
+            $translation = $english[$path] ?? null;
+            $file = $locale === 'en' && $translation !== null ? $translation : $original;
+            $chapters[$path] = new DocumentationChapter(
+                $path,
+                $file['title'],
+                $file['path'],
+                $file['relative'],
+                $file['order'],
+                $locale === 'en' && $translation === null,
+                $file['type'],
+                $file['parents'],
+                $file['links'],
             );
         }
         uasort($chapters, static fn (DocumentationChapter $a, DocumentationChapter $b): int => ($a->order <=> $b->order) ?: strcmp($a->slug, $b->slug));
 
         return $chapters;
+    }
+
+    /**
+     * @return array<string, array{
+     *     title: string, path: string, relative: string, order: int,
+     *     type: DocumentationNodeType, parents: list<string>, anchors: list<string>,
+     *     rawLinks: list<string>, links: array<string, array{path: string, fragment: ?string}>
+     * }>
+     */
+    private function languageFiles(string $directory, string $language, bool $requireIndexes): array
+    {
+        $languageDirectory = $directory.'/'.$language;
+        $languageRoot = realpath($languageDirectory);
+        if ($languageRoot === false) {
+            return [];
+        }
+        $documentationRoot = realpath($directory);
+        if ($documentationRoot === false || ! str_starts_with($languageRoot, $documentationRoot.DIRECTORY_SEPARATOR)) {
+            throw new InvalidArgumentException("Documentation language directory escapes its source: {$languageDirectory}");
+        }
+
+        $files = [];
+        $iterator = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($languageRoot, RecursiveDirectoryIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::SELF_FIRST,
+        );
+
+        foreach ($iterator as $item) {
+            $path = $item->getPathname();
+            $resolved = realpath($path);
+            if ($resolved === false || ! str_starts_with($resolved, $languageRoot.DIRECTORY_SEPARATOR)) {
+                throw new InvalidArgumentException("Documentation path escapes its source: {$path}");
+            }
+            if ($item->isLink()) {
+                throw new InvalidArgumentException("Documentation symlinks are not supported: {$path}");
+            }
+            if ($item->isDir()) {
+                if ($requireIndexes && ! is_file($resolved.'/_index.md')) {
+                    throw new InvalidArgumentException("Missing documentation section index: {$path}/_index.md");
+                }
+
+                continue;
+            }
+            if (strtolower($item->getExtension()) !== 'md') {
+                continue;
+            }
+
+            $relative = str_replace('\\', '/', substr($path, strlen($languageRoot) + 1));
+            $directorySegments = dirname($relative) === '.' ? [] : explode('/', dirname($relative));
+            $sectionPaths = [];
+            $sectionOrders = [];
+            $canonicalSegments = [];
+            foreach ($directorySegments as $segment) {
+                [$slug, $order] = $this->orderedSegment($segment, $path);
+                $canonicalSegments[] = $slug;
+                $sectionPaths[] = implode('/', $canonicalSegments);
+                $sectionOrders[] = $order;
+            }
+
+            $filename = pathinfo($relative, PATHINFO_FILENAME);
+            if ($filename === '_index') {
+                $canonical = implode('/', $canonicalSegments);
+                $type = $canonical === '' ? DocumentationNodeType::Guide : DocumentationNodeType::Section;
+                $parents = $type === DocumentationNodeType::Section ? array_slice($sectionPaths, 0, -1) : [];
+                $order = $sectionOrders === [] ? -1 : $sectionOrders[array_key_last($sectionOrders)];
+            } else {
+                [$slug, $order] = $this->orderedSegment($filename, $path);
+                $canonical = implode('/', [...$canonicalSegments, $slug]);
+                $type = DocumentationNodeType::Chapter;
+                $parents = $sectionPaths;
+            }
+
+            if (isset($files[$canonical])) {
+                throw new InvalidArgumentException("Duplicate documentation path: {$path}");
+            }
+
+            $markdown = file_get_contents($resolved);
+            if ($markdown === false || ! preg_match('/^#[ \t]+(.+)$/m', $markdown, $heading)) {
+                throw new InvalidArgumentException("Missing chapter heading: {$path}");
+            }
+            $title = trim((string) preg_replace('/[ \t]+\{#[a-z][a-z0-9_-]*\}[ \t]*$/i', '', $heading[1]));
+            if ($title === '') {
+                throw new InvalidArgumentException("Missing chapter heading: {$path}");
+            }
+
+            preg_match_all('/^#{1,6}[ \t]+.+?[ \t]+\{#([a-z][a-z0-9_-]*)\}[ \t]*$/mi', $markdown, $anchorMatches);
+            $anchors = $anchorMatches[1];
+            if (count($anchors) !== count(array_unique($anchors))) {
+                throw new InvalidArgumentException("Duplicate documentation anchor: {$path}");
+            }
+            $targets = [];
+            foreach ((new DocumentationMarkdown($markdown))->links() as $link) {
+                $targets[] = $link->getUrl();
+            }
+
+            $files[$canonical] = [
+                'title' => $title,
+                'path' => $resolved,
+                'relative' => $relative,
+                'order' => $order,
+                'type' => $type,
+                'parents' => $parents,
+                'anchors' => $anchors,
+                'rawLinks' => $targets,
+                'links' => [],
+            ];
+        }
+
+        return $this->resolveLinks($files, $language);
+    }
+
+    /** @return array{string, int} */
+    private function orderedSegment(string $segment, string $path): array
+    {
+        $ordered = preg_match('/^(\d+)[-_](.+)$/D', $segment, $matches);
+        $slug = Str::slug($ordered ? $matches[2] : $segment);
+        if ($slug === '') {
+            throw new InvalidArgumentException("Invalid documentation path: {$path}");
+        }
+
+        return [$slug, $ordered ? (int) $matches[1] : 0];
+    }
+
+    /**
+     * @param array<string, array{
+     *     title: string, path: string, relative: string, order: int,
+     *     type: DocumentationNodeType, parents: list<string>, anchors: list<string>,
+     *     rawLinks: list<string>, links: array<string, array{path: string, fragment: ?string}>
+     * }> $files
+     * @return array<string, array{
+     *     title: string, path: string, relative: string, order: int,
+     *     type: DocumentationNodeType, parents: list<string>, anchors: list<string>,
+     *     rawLinks: list<string>, links: array<string, array{path: string, fragment: ?string}>
+     * }>
+     */
+    private function resolveLinks(array $files, string $language): array
+    {
+        $byRelativePath = [];
+        foreach ($files as $canonical => $file) {
+            $byRelativePath[$file['relative']] = $canonical;
+        }
+
+        foreach ($files as $canonical => $file) {
+            foreach ($file['rawLinks'] as $target) {
+                if (str_starts_with($target, '#')) {
+                    $this->assertAnchor($target, $file, $file['path']);
+
+                    continue;
+                }
+
+                $url = parse_url($target);
+                if ($url === false || isset($url['scheme']) || isset($url['host']) || str_starts_with($target, '/')) {
+                    continue;
+                }
+                $targetPath = $url['path'] ?? '';
+                if (strtolower(pathinfo($targetPath, PATHINFO_EXTENSION)) !== 'md') {
+                    continue;
+                }
+                if (isset($url['query'])) {
+                    throw new InvalidArgumentException("Documentation links cannot contain a query: {$file['path']}");
+                }
+
+                $relativeTarget = $this->normalizeRelativePath(dirname($file['relative']), rawurldecode($targetPath));
+                $targetCanonical = $byRelativePath[$relativeTarget] ?? null;
+                if ($targetCanonical === null) {
+                    throw new InvalidArgumentException("Missing {$language} documentation link target {$target} in {$file['path']}");
+                }
+                $fragment = $url['fragment'] ?? null;
+                if ($fragment !== null) {
+                    $this->assertAnchor('#'.$fragment, $files[$targetCanonical], $file['path']);
+                }
+                $files[$canonical]['links'][$target] = ['path' => $targetCanonical, 'fragment' => $fragment];
+            }
+        }
+
+        return $files;
+    }
+
+    /** @param array{anchors: list<string>} $file */
+    private function assertAnchor(string $fragment, array $file, string $sourcePath): void
+    {
+        $anchor = substr($fragment, 1);
+        if (! preg_match('/^[a-z][a-z0-9_-]*$/D', $anchor) || ! in_array($anchor, $file['anchors'], true)) {
+            throw new InvalidArgumentException("Missing documentation anchor {$fragment} in {$sourcePath}");
+        }
+    }
+
+    private function normalizeRelativePath(string $directory, string $path): string
+    {
+        $segments = [];
+        foreach (explode('/', ($directory === '.' ? '' : $directory).'/'.$path) as $segment) {
+            if ($segment === '' || $segment === '.') {
+                continue;
+            }
+            if ($segment === '..') {
+                if ($segments === []) {
+                    throw new InvalidArgumentException("Documentation link escapes its source: {$path}");
+                }
+                array_pop($segments);
+
+                continue;
+            }
+            $segments[] = $segment;
+        }
+
+        return implode('/', $segments);
     }
 }

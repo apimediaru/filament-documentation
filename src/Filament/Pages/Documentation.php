@@ -5,8 +5,15 @@ namespace ApiMedia\Documentation\Filament\Pages;
 use ApiMedia\Documentation\DocumentationPlugin;
 use Filament\Facades\Filament;
 use Filament\Pages\Page;
+use Filament\Pages\PageConfiguration;
+use Filament\Panel;
 use Filament\Support\Icons\Heroicon;
+use Illuminate\Support\Arr;
+use Illuminate\Support\Facades\Route;
 use Livewire\Attributes\Locked;
+use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
+use Throwable;
+use UnitEnum;
 
 class Documentation extends Page
 {
@@ -20,6 +27,26 @@ class Documentation extends Page
     #[Locked]
     public ?string $chapter = null;
 
+    #[Locked]
+    public bool $catalogError = false;
+
+    public static function routes(Panel $panel, ?PageConfiguration $configuration = null): void
+    {
+        $middleware = static::getRouteMiddleware($panel);
+        if ($configuration) {
+            $middleware = [...Arr::wrap($middleware), "page-configuration:{$configuration->getKey()}"];
+        }
+
+        Route::get(static::getRoutePath($panel).'/{source?}/{chapter?}', static::class)
+            ->middleware($middleware)
+            ->withoutMiddleware(static::getWithoutRouteMiddleware($panel))
+            ->where([
+                'source' => '[a-z0-9]+(?:-[a-z0-9]+)*',
+                'chapter' => '.*',
+            ])
+            ->name(static::getRelativeRouteName($panel));
+    }
+
     public static function getNavigationLabel(): string
     {
         return __('documentation::documentation.title');
@@ -30,33 +57,117 @@ class Documentation extends Page
         return static::getNavigationLabel();
     }
 
-    public function mount(): void
+    public static function getNavigationGroup(): string|UnitEnum|null
     {
-        // Chapter links load the page, so read identifiers without Livewire's JSON decoding.
+        return self::registeredPlugin()?->getNavigationGroup();
+    }
+
+    public static function canAccess(): bool
+    {
+        return self::registeredPlugin()?->canAccessPage() ?? false;
+    }
+
+    public static function chapterUrl(string $source, string $chapter = '', ?string $panelId = null): string
+    {
+        $parameters = ['source' => $source];
+        if ($chapter !== '') {
+            $parameters['chapter'] = $chapter;
+        }
+
+        return static::getUrl($parameters, panel: $panelId);
+    }
+
+    public function mount(?string $source = null, ?string $chapter = null): void
+    {
         $query = request()->query();
         if (array_key_exists('source', $query) || array_key_exists('chapter', $query)) {
-            $source = $query['source'] ?? null;
-            $chapter = $query['chapter'] ?? null;
-            $this->source = is_string($source) ? $source : '';
-            $this->chapter = is_string($chapter) ? $chapter : '';
+            $querySource = $query['source'] ?? null;
+            $queryChapter = $query['chapter'] ?? null;
+            if (is_string($querySource) && ($queryChapter === null || is_string($queryChapter))) {
+                $this->redirect(static::chapterUrl($querySource, $queryChapter ?? ''), navigate: true);
+
+                return;
+            }
+            $this->source = '';
+            $this->chapter = '';
 
             return;
         }
-        foreach ($this->plugin()->sources() as $source) {
-            if ($source->chapters !== []) {
-                $this->source = $source->id;
-                $this->chapter = array_key_first($source->chapters);
-                break;
+
+        try {
+            $plugin = $this->plugin();
+            $sources = $plugin->sources();
+            if ($source === null) {
+                foreach ($sources as $availableSource) {
+                    $first = $availableSource->firstChapter();
+                    if ($first !== null) {
+                        $this->redirect(static::chapterUrl($availableSource->id, $first->slug), navigate: true);
+
+                        return;
+                    }
+                }
+
+                return;
             }
+
+            $this->source = $source;
+            if (! $plugin->hasSource($source)) {
+                $this->chapter = $chapter ?? '';
+
+                return;
+            }
+
+            $availableSource = $sources[$source] ?? null;
+            if ($availableSource === null) {
+                abort_if($plugin->sourceHasChapters($source), 403);
+                $this->chapter = $chapter ?? '';
+
+                return;
+            }
+
+            if ($chapter === null) {
+                if ($availableSource->chapter('') !== null) {
+                    $this->chapter = '';
+
+                    return;
+                }
+                $first = $availableSource->firstChapter();
+                if ($first !== null) {
+                    $this->redirect(static::chapterUrl($source, $first->slug), navigate: true);
+                }
+
+                return;
+            }
+
+            $this->chapter = $chapter;
+            if ($availableSource->chapter($chapter) === null && $plugin->hasChapter($source, $chapter)) {
+                abort(403);
+            }
+        } catch (Throwable $exception) {
+            $this->handleCatalogError($exception);
         }
     }
 
     protected function getViewData(): array
     {
-        $sources = $this->plugin()->sources();
-        $chapter = $sources[$this->source]->chapters[$this->chapter] ?? null;
+        if ($this->catalogError) {
+            return ['sources' => [], 'current' => null, 'html' => null, 'catalogError' => true];
+        }
 
-        return ['sources' => $sources, 'current' => $chapter, 'html' => $chapter?->html()];
+        try {
+            $sources = $this->plugin()->sources();
+            $source = $sources[$this->source] ?? null;
+            $chapter = $this->chapter === null ? null : $source?->chapter($this->chapter);
+            $html = $chapter?->html(static fn (string $path): ?string => $source->chapter($path) === null
+                ? null
+                : static::chapterUrl($source->id, $path));
+
+            return ['sources' => $sources, 'current' => $chapter, 'html' => $html, 'catalogError' => false];
+        } catch (Throwable $exception) {
+            $this->handleCatalogError($exception);
+
+            return ['sources' => [], 'current' => null, 'html' => null, 'catalogError' => true];
+        }
     }
 
     private function plugin(): DocumentationPlugin
@@ -65,5 +176,28 @@ class Documentation extends Page
         assert($plugin instanceof DocumentationPlugin);
 
         return $plugin;
+    }
+
+    private static function registeredPlugin(): ?DocumentationPlugin
+    {
+        $panel = Filament::getCurrentPanel();
+        if ($panel === null || ! $panel->hasPlugin('documentation')) {
+            return null;
+        }
+        $plugin = $panel->getPlugin('documentation');
+
+        return $plugin instanceof DocumentationPlugin ? $plugin : null;
+    }
+
+    private function handleCatalogError(Throwable $exception): void
+    {
+        if ($exception instanceof HttpExceptionInterface) {
+            throw $exception;
+        }
+        if (! app()->isProduction()) {
+            throw $exception;
+        }
+        report($exception);
+        $this->catalogError = true;
     }
 }
