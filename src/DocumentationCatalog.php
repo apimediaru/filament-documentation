@@ -112,17 +112,17 @@ final class DocumentationCatalog
         foreach ($english as $path => $translation) {
             $original = $russian[$path] ?? null;
             if ($original === null) {
-                throw new InvalidArgumentException("English documentation has no Russian original: {$translation['relative']}");
+                throw new InvalidArgumentException("English documentation has no Russian original: {$translation->relative}");
             }
-            if ($original['relative'] !== $translation['relative']) {
-                throw new InvalidArgumentException("Mismatched documentation translations: {$translation['relative']}");
+            if ($original->relative !== $translation->relative) {
+                throw new InvalidArgumentException("Mismatched documentation translations: {$translation->relative}");
             }
-            $originalAnchors = $original['anchors'];
-            $translationAnchors = $translation['anchors'];
+            $originalAnchors = $original->anchors;
+            $translationAnchors = $translation->anchors;
             sort($originalAnchors);
             sort($translationAnchors);
             if ($originalAnchors !== $translationAnchors) {
-                throw new InvalidArgumentException("Mismatched documentation anchors: {$translation['relative']}");
+                throw new InvalidArgumentException("Mismatched documentation anchors: {$translation->relative}");
             }
         }
 
@@ -132,14 +132,14 @@ final class DocumentationCatalog
             $file = $locale === 'en' && $translation !== null ? $translation : $original;
             $chapters[$path] = new DocumentationChapter(
                 $path,
-                $file['title'],
-                $file['path'],
-                $file['relative'],
-                $file['order'],
+                $file->title,
+                $file->path,
+                $file->relative,
+                $file->order,
                 $locale === 'en' && $translation === null,
-                $file['type'],
-                $file['parents'],
-                $file['links'],
+                $file->type,
+                $file->parents,
+                $file->links,
             );
         }
         uasort($chapters, static fn (DocumentationChapter $a, DocumentationChapter $b): int => ($a->order <=> $b->order) ?: strcmp($a->slug, $b->slug));
@@ -147,13 +147,7 @@ final class DocumentationCatalog
         return $chapters;
     }
 
-    /**
-     * @return array<string, array{
-     *     title: string, path: string, relative: string, order: int,
-     *     type: DocumentationNodeType, parents: list<string>, anchors: list<string>,
-     *     rawLinks: list<string>, links: array<string, array{path: string, fragment: ?string}>
-     * }>
-     */
+    /** @return array<string, DocumentationCatalogFile> */
     private function languageFiles(string $directory, string $language, bool $requireIndexes): array
     {
         $languageDirectory = $directory.'/'.$language;
@@ -240,17 +234,16 @@ final class DocumentationCatalog
                 $targets[] = $link->getUrl();
             }
 
-            $files[$canonical] = [
-                'title' => $title,
-                'path' => $resolved,
-                'relative' => $relative,
-                'order' => $order,
-                'type' => $type,
-                'parents' => $parents,
-                'anchors' => $anchors,
-                'rawLinks' => $targets,
-                'links' => [],
-            ];
+            $files[$canonical] = new DocumentationCatalogFile(
+                title: $title,
+                path: $resolved,
+                relative: $relative,
+                order: $order,
+                type: $type,
+                parents: $parents,
+                anchors: $anchors,
+                rawLinks: $targets,
+            );
         }
 
         return $this->resolveLinks($files, $language);
@@ -269,28 +262,20 @@ final class DocumentationCatalog
     }
 
     /**
-     * @param array<string, array{
-     *     title: string, path: string, relative: string, order: int,
-     *     type: DocumentationNodeType, parents: list<string>, anchors: list<string>,
-     *     rawLinks: list<string>, links: array<string, array{path: string, fragment: ?string}>
-     * }> $files
-     * @return array<string, array{
-     *     title: string, path: string, relative: string, order: int,
-     *     type: DocumentationNodeType, parents: list<string>, anchors: list<string>,
-     *     rawLinks: list<string>, links: array<string, array{path: string, fragment: ?string}>
-     * }>
+     * @param  array<string, DocumentationCatalogFile>  $files
+     * @return array<string, DocumentationCatalogFile>
      */
     private function resolveLinks(array $files, string $language): array
     {
         $byRelativePath = [];
         foreach ($files as $canonical => $file) {
-            $byRelativePath[$file['relative']] = $canonical;
+            $byRelativePath[$file->relative] = $canonical;
         }
 
         foreach ($files as $canonical => $file) {
-            foreach ($file['rawLinks'] as $target) {
+            foreach ($file->rawLinks as $target) {
                 if (str_starts_with($target, '#')) {
-                    $this->assertAnchor($target, $file, $file['path']);
+                    $this->assertAnchor($target, $file, $file->path);
 
                     continue;
                 }
@@ -304,30 +289,29 @@ final class DocumentationCatalog
                     continue;
                 }
                 if (isset($url['query'])) {
-                    throw new InvalidArgumentException("Documentation links cannot contain a query: {$file['path']}");
+                    throw new InvalidArgumentException("Documentation links cannot contain a query: {$file->path}");
                 }
 
-                $relativeTarget = $this->normalizeRelativePath(dirname($file['relative']), rawurldecode($targetPath));
+                $relativeTarget = $this->normalizeRelativePath(dirname($file->relative), rawurldecode($targetPath));
                 $targetCanonical = $byRelativePath[$relativeTarget] ?? null;
                 if ($targetCanonical === null) {
-                    throw new InvalidArgumentException("Missing {$language} documentation link target {$target} in {$file['path']}");
+                    throw new InvalidArgumentException("Missing {$language} documentation link target {$target} in {$file->path}");
                 }
                 $fragment = $url['fragment'] ?? null;
                 if ($fragment !== null) {
-                    $this->assertAnchor('#'.$fragment, $files[$targetCanonical], $file['path']);
+                    $this->assertAnchor('#'.$fragment, $files[$targetCanonical], $file->path);
                 }
-                $files[$canonical]['links'][$target] = ['path' => $targetCanonical, 'fragment' => $fragment];
+                $files[$canonical] = $files[$canonical]->withLink($target, $targetCanonical, $fragment);
             }
         }
 
         return $files;
     }
 
-    /** @param array{anchors: list<string>} $file */
-    private function assertAnchor(string $fragment, array $file, string $sourcePath): void
+    private function assertAnchor(string $fragment, DocumentationCatalogFile $file, string $sourcePath): void
     {
         $anchor = substr($fragment, 1);
-        if (! preg_match('/^[a-z][a-z0-9_-]*$/D', $anchor) || ! in_array($anchor, $file['anchors'], true)) {
+        if (! preg_match('/^[a-z][a-z0-9_-]*$/D', $anchor) || ! in_array($anchor, $file->anchors, true)) {
             throw new InvalidArgumentException("Missing documentation anchor {$fragment} in {$sourcePath}");
         }
     }
